@@ -96,6 +96,23 @@ describe('createGuard: nothing is dropped silently', () => {
 });
 
 describe('createGuard: unchecked trades are not silent', () => {
+  it("says a checker error's help once per UTC day, whole, beside the short reason", async () => {
+    let t = Date.UTC(2026, 10, 4, 10);
+    const warn = vi.fn();
+    const help = 'true402 swap guard: free checks used up. ' + 'x'.repeat(300) + ' Setup: https://true402.dev/buy#fund';
+    const guard = createGuard(async () => { throw Object.assign(new Error('the free daily checks are used up'), { help }); }, { warn }, () => t);
+    await guard('exec', buy);
+    t += 30 * 60_000; // a later trade the same day: the reason may repeat, the help does not
+    await guard('exec', buy);
+    const helps = () => warn.mock.calls.map((c) => c[0] as string).filter((m) => m.includes('Setup: https://true402.dev/buy#fund'));
+    expect(helps()).toHaveLength(1);
+    expect(helps()[0]).toBe(help); // not cut to the 160-character reason limit
+    t = Date.UTC(2026, 10, 5, 0, 5);
+    await guard('exec', buy);
+    expect(helps()).toHaveLength(2);
+  });
+
+
   it('warns once per reason per 10 minutes', async () => {
     let t = 0;
     const warn = vi.fn();

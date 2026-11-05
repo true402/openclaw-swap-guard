@@ -145,6 +145,19 @@ function strings(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
 }
 
+/**
+ * The free allowance ran out and there is no payer key. The message stays short (it becomes the
+ * token's "could not be checked" reason, which the guard truncates); `help` is the one-a-day line
+ * telling the user how to keep checking. It is OUR text, built from this config — never text from
+ * the server, which a guard pointed at another base URL would be relaying unchecked.
+ */
+export class FreeChecksUsedUp extends Error {
+  constructor(readonly help: string) {
+    super('the free daily checks are used up');
+    this.name = 'FreeChecksUsedUp';
+  }
+}
+
 export function createChecker(cfg: CheckConfig = {}): Checker {
   const baseUrl = cfg.baseUrl ?? 'https://true402.dev/api';
   const timeoutMs = cfg.timeoutMs ?? 15_000;
@@ -178,7 +191,13 @@ export function createChecker(cfg: CheckConfig = {}): Checker {
     // (ClawHub scan, 2026-10-20). payStall bounds it by itself (30 s probe, 120 s paid leg).
     const body = await free(path, t.token);
     if (body !== null) return toVerdict(body);
-    if (!cfg.payerPrivateKey) throw new Error('the free daily checks are used up — set TRUE402_PAYER_PRIVATE_KEY to pay per check');
+    if (!cfg.payerPrivateKey) {
+      throw new FreeChecksUsedUp(
+        `true402 swap guard: today's free checks are used up (they reset at 00:00 UTC), so tokens are not being checked. ` +
+          `To keep checking, set TRUE402_PAYER_PRIVATE_KEY to a dedicated Base wallet holding a little USDC: each paid check costs at most $${perCheck} (maxAmountUsd), ` +
+          `at most ${perDay} a day (maxPaidChecksPerDay), and no ETH is needed. Setup: https://true402.dev/buy#fund`
+      );
+    }
     const today = new Date(now()).toISOString().slice(0, 10);
     let limitReached = false;
     try {

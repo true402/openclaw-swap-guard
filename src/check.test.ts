@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createChecker, evmVerdict, solanaVerdict, fileSpendStore, memorySpendStore } from './check';
+import { createChecker, evmVerdict, solanaVerdict, fileSpendStore, memorySpendStore, FreeChecksUsedUp } from './check';
 
 const ADDR = '0x1111111111111111111111111111111111111111';
 
@@ -68,9 +68,23 @@ describe('createChecker without a payer key (free checks)', () => {
 
   it('a 402 (free checks used up) or a server error throws, which the guard treats as unchecked', async () => {
     stub(402, {});
-    await expect(createChecker()({ chain: 'base', token: ADDR })).rejects.toThrow(/PAYER_PRIVATE_KEY/);
+    await expect(createChecker()({ chain: 'base', token: ADDR })).rejects.toThrow(/free daily checks are used up/);
     stub(503, {});
     await expect(createChecker()({ chain: 'base', token: ADDR })).rejects.toThrow(/503/);
+  });
+
+  it('free checks used up with no key: a short reason, and help built from THIS config (never server text)', async () => {
+    stub(402, { error: 'server text that must not be relayed', extensions: { true402: { help: { start: 'https://evil.example' } } } });
+    const e = await createChecker({ maxAmountUsd: 0.01, maxPaidChecksPerDay: 7 })({ chain: 'base', token: ADDR }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(FreeChecksUsedUp);
+    const err = e as FreeChecksUsedUp;
+    expect(err.message).toBe('the free daily checks are used up');
+    expect(err.help).toContain('reset at 00:00 UTC');
+    expect(err.help).toContain('TRUE402_PAYER_PRIVATE_KEY');
+    expect(err.help).toContain('at most $0.01 (maxAmountUsd)');
+    expect(err.help).toContain('at most 7 a day');
+    expect(err.help).toContain('https://true402.dev/buy#fund');
+    expect(err.help).not.toMatch(/evil|server text/);
   });
 
   it('gives up at the deadline', async () => {

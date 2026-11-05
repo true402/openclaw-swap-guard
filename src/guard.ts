@@ -58,6 +58,16 @@ export function createGuard(check: Checker, cfg: GuardConfig = {}, now: () => nu
     cfg.warn(`true402 swap guard: a token could not be checked (${why}); the trade was ${cfg.onUnchecked === 'block' ? 'blocked' : cfg.onUnchecked === 'ask' ? 'held for approval' : 'allowed unchecked'}.`);
   };
 
+  // A checker error may carry `help`: what the user can do about it (today: how to keep checking once
+  // the free allowance is used up). Said once per UTC day, not on every trade.
+  let helpDay = '';
+  const helpOnce = (help: string) => {
+    const day = new Date(now()).toISOString().slice(0, 10);
+    if (!cfg.warn || helpDay === day) return;
+    helpDay = day;
+    cfg.warn(clean(help, 600));
+  };
+
   async function verdict(t: TradeTarget & { chain: Chain }, signal?: AbortSignal): Promise<Verdict> {
     const key = `${t.chain}:${t.token.toLowerCase()}`;
     const hit = cache.get(key);
@@ -67,6 +77,8 @@ export function createGuard(check: Checker, cfg: GuardConfig = {}, now: () => nu
       v = await check(t, signal);
     } catch (e) {
       v = { level: 'unchecked', reasons: [clean(e instanceof Error ? e.message : String(e))] };
+      const help = (e as { help?: unknown } | null)?.help;
+      if (typeof help === 'string') helpOnce(help);
     }
     // Never cache "unchecked": the next call may get through (allowance reset, API back).
     if (v.level !== 'unchecked') cache.set(key, { at: now(), v });
