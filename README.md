@@ -28,9 +28,9 @@ It recognises buys in shell commands the way trading skills run them (`--token-o
 
 ## Paying for checks
 
-No setup is needed for a few checks a day: the guard uses true402's free daily allowance.
+No setup is needed for a few checks a day: the guard uses true402's free daily allowance. When it is used up (it resets at 00:00 UTC), tokens go unchecked and the guard says so in one warning a day, with what to do next.
 
-For more, give it a **dedicated, low-balance** Base wallet holding a little USDC (gas is sponsored):
+For more, give it a **dedicated, low-balance** Base wallet holding a little USDC (gas is sponsored; [how to set one up](https://true402.dev/buy#fund)):
 
 ```bash
 export TRUE402_PAYER_PRIVATE_KEY=0x…
