@@ -4,6 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createChecker, evmVerdict, solanaVerdict, fileSpendStore, memorySpendStore, FreeChecksUsedUp } from './check';
 
+import { readConfig } from './index';
+
+// The host provides this module at runtime; it is not installed here.
+vi.mock('openclaw/plugin-sdk/plugin-entry', () => ({ definePluginEntry: (e: unknown) => e }));
+
 const ADDR = '0x1111111111111111111111111111111111111111';
 
 describe('evmVerdict', () => {
@@ -106,6 +111,24 @@ describe('createChecker: an overall spending limit (ClawHub scan, 2026-10-20)', 
     await expect(check({ chain: 'base', token: ADDR })).rejects.toThrow(/daily limit of 2 paid checks/);
     t = Date.parse('2026-10-21T00:00:01Z');
     await expect(check({ chain: 'base', token: ADDR })).rejects.not.toThrow(/daily limit/);
+  });
+});
+
+describe('a limit of 0 means never pay (2026-12-17)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([{ maxPaidChecksPerDay: 0 }, { maxAmountUsd: 0 }])('%j: no payment is attempted or counted', async (limit) => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 402 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const store = memorySpendStore();
+    const check = createChecker({ payerPrivateKey: '0x' + '11'.repeat(32), spendStore: store, ...limit });
+    await expect(check({ chain: 'base', token: ADDR })).rejects.toThrow(/paid checks are turned off/);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // the free request only
+    expect(store.read().count).toBe(0);
+  });
+  it('the plugin settings keep 0; a negative or non-numeric value is still the default', () => {
+    expect(readConfig({ maxPaidChecksPerDay: 0, maxAmountUsd: 0 })).toMatchObject({ maxPaidChecksPerDay: 0, maxAmountUsd: 0 });
+    for (const bad of [-1, NaN, '5', null]) expect(readConfig({ maxPaidChecksPerDay: bad, maxAmountUsd: bad, timeoutMs: bad })).toMatchObject({ maxPaidChecksPerDay: undefined, maxAmountUsd: undefined, timeoutMs: undefined });
+    expect(readConfig({ timeoutMs: 0 }).timeoutMs).toBeUndefined();
   });
 });
 

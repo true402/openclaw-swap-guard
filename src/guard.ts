@@ -5,7 +5,7 @@
 // free allowance used up, the address is a wallet not a token, a chain mismatch — lets the trade
 // through by default (onUnchecked), because a guard that breaks every swap when a third party
 // hiccups gets uninstalled, and then it protects nobody.
-import { detectTrade, type Chain, type TradeTarget } from './detect.js';
+import { detectTrade, UNREAD, type Chain, type TradeTarget } from './detect.js';
 
 export interface Verdict {
   /** 'danger' blocks; 'caution' may ask; 'ok' passes; 'unchecked' = could not establish. */
@@ -86,8 +86,11 @@ export function createGuard(check: Checker, cfg: GuardConfig = {}, now: () => nu
   }
 
   return async function beforeToolCall(toolName: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<HookResult | undefined> {
-    const targets = detectTrade(toolName, params, cfg.defaultChain ?? 'base').filter((t) => !allow.has(t.token.toLowerCase()));
-    if (!targets.length) return undefined;
+    const found = detectTrade(toolName, params, cfg.defaultChain ?? 'base').filter((t) => !allow.has(t.token.toLowerCase()));
+    if (!found.length) return undefined;
+    // Parameters past the reading limit may name any token: like too many tokens, never waved through.
+    const targets = found.filter((t) => t.token !== UNREAD);
+    const unread = targets.length < found.length ? 'this call has more parameters than the guard reads, so it may name a token that was not checked' : undefined;
 
     // One token can be listed on several chains (the default chain is always among them). Results are
     // combined PER TOKEN: a real verdict on any chain counts, and "not a token here" from the other
@@ -140,6 +143,10 @@ export function createGuard(check: Checker, cfg: GuardConfig = {}, now: () => nu
           `the plugin's allowTokens setting.`,
       };
     }
+    if (unread) {
+      warnOnce(unread);
+      if (cfg.onUnchecked === 'block') return { block: true, blockReason: `true402 swap guard blocked this trade: ${unread}.` };
+    }
     const unchecked = results.find((r) => r.v.level === 'unchecked');
     if (unchecked) warnOnce(unchecked.v.reasons[0] ?? 'unknown');
     const uncheckedWhy = unchecked && `true402 could not check ${unchecked.t.token} on ${unchecked.t.chain}${reasonText(unchecked.v)}.`;
@@ -159,6 +166,7 @@ export function createGuard(check: Checker, cfg: GuardConfig = {}, now: () => nu
       if (severity !== 'critical') severity = 'warning';
     }
     if (unchecked && cfg.onUnchecked === 'ask') asks.push(uncheckedWhy as string);
+    if (unread) asks.push(`${unread}.`);
     if (asks.length) {
       const title = dangerSold ? 'Dangerous token — confirm the trade' : caution && cfg.onCaution === 'ask' ? 'Risky token — confirm the trade' : 'Unchecked token — confirm the trade';
       return { requireApproval: { title, description: asks.join(' '), severity } };

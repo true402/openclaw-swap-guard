@@ -20,9 +20,9 @@ export interface CheckConfig {
   baseUrl?: string;
   /** Give up after this many ms and treat the token as unchecked. Default 15000. */
   timeoutMs?: number;
-  /** Never pay more than this for one check, in USDC. Default 0.02 (checks cost $0.005–0.008). */
+  /** Never pay more than this for one check, in USDC. Default 0.02 (checks cost $0.005–0.008). 0 = never pay. */
   maxAmountUsd?: number;
-  /** At most this many PAID checks per UTC day; beyond it only free checks run. Default 50. */
+  /** At most this many PAID checks per UTC day; beyond it only free checks run. Default 50. 0 = never pay. */
   maxPaidChecksPerDay?: number;
   /** Clock, for tests. */
   now?: () => number;
@@ -191,6 +191,7 @@ export function createChecker(cfg: CheckConfig = {}): Checker {
     // (ClawHub scan, 2026-10-20). payStall bounds it by itself (30 s probe, 120 s paid leg).
     const body = await free(path, t.token);
     if (body !== null) return toVerdict(body);
+    if (!(perCheck > 0 && perDay > 0)) throw new Error('the free daily checks are used up, and paid checks are turned off (maxAmountUsd or maxPaidChecksPerDay is 0)');
     if (!cfg.payerPrivateKey) {
       throw new FreeChecksUsedUp(
         `true402 swap guard: today's free checks are used up (they reset at 00:00 UTC), so tokens are not being checked. ` +

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectTrade } from './detect';
+import { UNREAD, detectTrade } from './detect';
 
 const ADDR = '0x1111111111111111111111111111111111111111';
 const USDC_BASE = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
@@ -148,5 +148,138 @@ describe('evasion attempts (commit security review, 2026-10-19)', () => {
     for (const command of [`bot buy ${SCAM} # --chain bsc`, `bot buy ${SCAM} # --chain solana`, `echo --network eth; bot buy ${SCAM}`]) {
       expect(detectTrade('exec', { command }), command).toContainEqual({ chain: 'base', token: SCAM });
     }
+  });
+});
+
+describe('chain names (2026-12-17): an unfamiliar spelling never makes a token disappear', () => {
+  const EVM_ALIASES: [unknown, string][] = [
+    ['base-mainnet', 'base'], ['Base Mainnet', 'base'], ['BASE_MAINNET', 'base'], ['0x2105', 'base'], [8453, 'base'], ['eip155:8453', 'base'], [{ id: 8453, name: 'Base' }, 'base'],
+    ['ethereum-mainnet', 'ethereum'], ['eth', 'ethereum'], ['eth-mainnet', 'ethereum'], ['mainnet', 'ethereum'], ['0x1', 'ethereum'], ['eip155:1', 'ethereum'],
+    ['bsc-mainnet', 'bsc'], ['BNB Chain', 'bsc'], ['bnb-smart-chain', 'bsc'], ['Binance Smart Chain', 'bsc'], ['0x38', 'bsc'], ['eip155:56', 'bsc'],
+  ];
+  it.each(EVM_ALIASES)('chain %j is %s', (chain, expected) => {
+    expect(detectTrade('swap', { tokenOut: ADDR, chain })).toEqual([{ chain: expected, token: ADDR }]);
+  });
+
+  const SOLANA_NAMES = ['mainnet-beta', 'solana-mainnet', 'mainnet', 'Solana Mainnet', 'SOLANA_MAINNET', 'solana-mainnet-beta', 'Mainnet Beta', 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'];
+  it.each(SOLANA_NAMES)('a mint on network "%s" is a Solana token', (network) => {
+    expect(detectTrade('jupiter_swap', { outputMint: MINT, network })).toEqual([{ chain: 'solana', token: MINT }]);
+    expect(detectTrade('exec', { command: `jup swap --network "${network}" --output-mint ${MINT}` })).toEqual([{ chain: 'solana', token: MINT }]);
+    expect(detectTrade('exec', { command: `swap ${MINT} --chain '${network}'` })).toEqual([{ chain: 'solana', token: MINT }]);
+  });
+
+  it('a chain nobody knows reports the mint as unsupported, never as nothing', () => {
+    for (const network of ['devnet', 'solana-devnet', 'Solana Devnet', 'testnet', 'sui', 'whatever']) {
+      expect(detectTrade('jupiter_swap', { outputMint: MINT, network }), network).toEqual([{ chain: 'unsupported', token: MINT }]);
+      expect(detectTrade('exec', { command: `swap ${MINT} --chain "${network}"` }), network).toEqual([{ chain: 'unsupported', token: MINT }]);
+      expect(detectTrade('exec', { command: `jup swap --output-mint ${MINT} --cluster "${network}"` }), network).toContainEqual({ chain: 'unsupported', token: MINT });
+    }
+  });
+
+  it('a test network is never read as its mainnet, even beside the mainnet name', () => {
+    for (const p of [{ chain: 'base-sepolia' }, { chain: 'Base Sepolia' }, { chainId: 84532 }, { chainId: '0x14a34' }, { chain: 'base', network: 'sepolia' }, { chain: 'base', chainId: 84532 }, { chain: 'bsc-testnet' }, { chain: 'ethereum', network: 'testnet' }]) {
+      expect(detectTrade('swap', { tokenOut: ADDR, ...p }), JSON.stringify(p)).toEqual([{ chain: 'unsupported', token: ADDR }]);
+    }
+    expect(detectTrade('swap', { outputMint: MINT, chain: 'solana', network: 'devnet' })).toEqual([{ chain: 'unsupported', token: MINT }]);
+  });
+
+  it('"mainnet" beside a chain name adds nothing to it', () => {
+    expect(detectTrade('swap', { tokenOut: ADDR, network: 'mainnet', chain: 'base' })).toEqual([{ chain: 'base', token: ADDR }]);
+    expect(detectTrade('swap', { tokenOut: ADDR, network: 'mainnet', chain: 'arbitrum' })).toEqual([{ chain: 'unsupported', token: ADDR }]);
+  });
+
+  it('--chain-id is read, and a 0x token keeps base58 words (keys, wallets) out of it', () => {
+    expect(detectTrade('exec', { command: `bot buy ${ADDR} --chain-id 56` })).toEqual([{ chain: 'bsc', token: ADDR }, { chain: 'base', token: ADDR }]);
+    expect(detectTrade('exec', { command: `bot buy ${ADDR} --network mainnet --ref ${MINT}` })).toEqual([{ chain: 'ethereum', token: ADDR }, { chain: 'base', token: ADDR }]);
+  });
+});
+
+describe('every output token of a structured call (2026-12-17)', () => {
+  const RUG = '0x5555555555555555555555555555555555555555';
+  const ROUTER = '0x9999999999999999999999999999999999999999';
+  const WALLET = '0x8888888888888888888888888888888888888888';
+  const WETH = '0x4200000000000000000000000000000000000006';
+  const base = (token: string) => ({ chain: 'base', token });
+
+  it('`to` cannot hide the token, and still is the token when nothing else names one', () => {
+    for (const p of [{ to: ROUTER, token: RUG }, { to: ROUTER, data: '0x', params: { token: RUG } }, { to: ROUTER, contract: RUG }, { to: ROUTER, args: { tokenOut: RUG } }]) {
+      expect(detectTrade('swap', p), JSON.stringify(p)).toEqual([base(RUG)]);
+    }
+    expect(detectTrade('swap', { from: USDC_BASE, to: RUG })).toEqual([base(RUG)]);
+    expect(detectTrade('swap', { to: ROUTER, token: USDC_BASE })).toEqual([]);
+    expect(detectTrade('swap', { to: ROUTER, address: RUG })).toContainEqual(base(RUG));
+  });
+
+  it('collects every output key, not only the first', () => {
+    expect(detectTrade('swap', { tokenOut: ADDR, buyToken: RUG })).toEqual([base(ADDR), base(RUG)]);
+    expect(detectTrade('swap', { outputTokens: [ADDR, USDC_BASE, RUG] })).toEqual([base(ADDR), base(RUG)]);
+  });
+
+  it('finds tokens in arrays and deeper objects, each on its own chain', () => {
+    expect(detectTrade('swap', { route: [{ tokenOut: RUG }] })).toEqual([base(RUG)]);
+    expect(detectTrade('swap', { params: { args: { order: { route: [{ tokenOut: { address: RUG, chainId: 56 } }] } } } })).toEqual([{ chain: 'bsc', token: RUG }]);
+    expect(detectTrade('batch_buy', { orders: [{ token: ADDR, chain: 'ethereum' }, { token: RUG, chain: 'bsc' }] })).toEqual([{ chain: 'ethereum', token: ADDR }, { chain: 'bsc', token: RUG }]);
+    expect(detectTrade('swap', { tokenOut: RUG, options: { chain: 'bsc' } })).toEqual([{ chain: 'bsc', token: RUG }]);
+    expect(detectTrade('swap', { path: [USDC_BASE, WETH, RUG] })).toEqual([base(RUG)]);
+    expect(detectTrade('swap', { from: { token: USDC_BASE }, to: { token: RUG } })).toEqual([base(RUG)]);
+  });
+
+  it('what the user SELLS is never a target, at any depth', () => {
+    for (const p of [
+      { tokenIn: RUG, tokenOut: USDC_BASE },
+      { tokenIn: { address: RUG }, tokenOut: { address: USDC_BASE } },
+      { from: { token: RUG }, to: { token: USDC_BASE } },
+      { fromToken: RUG, toToken: USDC_BASE, route: [{ tokenIn: RUG, tokenOut: WETH }, { tokenIn: WETH, tokenOut: USDC_BASE }] },
+      { action: { fromToken: { address: RUG }, toToken: { address: USDC_BASE } } },
+      { route: [{ hops: [{ inputToken: { address: RUG, pool: { address: ROUTER } }, outputToken: { address: USDC_BASE } }] }] },
+      { path: [RUG, WETH, USDC_BASE] },
+      { sellToken: RUG, buyToken: USDC_BASE, approvals: [{ token: RUG, spender: ROUTER }] },
+      { side: 'SELL', token: RUG },
+      { orders: [{ side: 'sell', token: RUG, quoteToken: USDC_BASE }] },
+      { tokenIn: RUG, token: RUG, tokenOut: USDC_BASE },
+    ]) expect(detectTrade('swap', p), JSON.stringify(p)).toEqual([]);
+    expect(detectTrade('jupiter_swap', { route: [{ inputMint: MINT, outputMint: 'So11111111111111111111111111111111111111112' }], network: 'mainnet-beta' })).toEqual([]);
+    expect(detectTrade('exec', { command: `jup swap --network mainnet --input-mint ${MINT} --output-mint So11111111111111111111111111111111111111112` })).toEqual([]);
+  });
+
+  it('a token with no direction beside an explicit bought one may be the sold one: asked about, never blocked', () => {
+    expect(detectTrade('swap', { token: RUG, tokenOut: USDC_BASE })).toEqual([{ ...base(RUG), maybeSold: true }]);
+  });
+
+  it('pools, routers and people nested in the call are not tokens', () => {
+    expect(detectTrade('swap', { tokenOut: ADDR, route: [{ pool: { address: ROUTER } }], user: { address: WALLET } })).toEqual([base(ADDR)]);
+    expect(detectTrade('swap', { symbol: 'PEPE', pools: [{ address: ROUTER }], account: { address: WALLET } })).toEqual([]);
+  });
+
+  it('a hostile payload cannot make the walk run away', () => {
+    const cyclic: Record<string, unknown> = { tokenOut: RUG };
+    cyclic.self = cyclic;
+    cyclic.list = [cyclic, cyclic, cyclic, cyclic];
+    expect(detectTrade('swap', cyclic)).toEqual([base(RUG), { chain: 'unsupported', token: UNREAD }]);
+    const many = Array.from({ length: 50_000 }, (_, i) => ({ tokenOut: `0x${(i + 1).toString(16).padStart(40, '0')}` }));
+    expect(detectTrade('swap', { route: many }).length).toBeLessThanOrEqual(20_000);
+  });
+
+  it('a token past the reading limits is reported as unread, never dropped in silence', () => {
+    const pad = Array.from({ length: 30_000 }, () => ({}));
+    const unread = { chain: 'unsupported', token: UNREAD };
+    expect(detectTrade('swap', { tokenOut: ADDR, pad, z: { z: { z: { tokenOut: RUG } } } })).toContainEqual(unread);
+    let deep: Record<string, unknown> = { tokenOut: RUG };
+    for (let i = 0; i < 40; i++) deep = { deep };
+    expect(detectTrade('swap', deep)).toEqual([unread]);
+  });
+
+  it('a token sold by one order does not hide the same token in another', () => {
+    const asked = [{ ...base(RUG), maybeSold: true }];
+    expect(detectTrade('swap', { orders: [{ side: 'sell', token: RUG }, { token: RUG }] })).toEqual(asked);
+    expect(detectTrade('swap', { history: { tokenIn: RUG }, token: RUG })).toEqual(asked);
+    expect(detectTrade('swap', { orders: [{ token: RUG }, { tokenOut: USDC_BASE }] })).toEqual(asked);
+  });
+});
+
+describe('snake_case commands (2026-12-17)', () => {
+  it('jupiter_swap / buy_token are trades; an upper-case variable name is not', () => {
+    for (const verb of ['jupiter_swap', 'buy_token', 'execute_buy_order']) expect(detectTrade('exec', { command: `${verb} ${ADDR}` }), verb).toEqual([{ chain: 'base', token: ADDR }]);
+    expect(detectTrade('exec', { command: `SWAP_ROUTER=${ADDR} cast call` })).toEqual([]);
   });
 });

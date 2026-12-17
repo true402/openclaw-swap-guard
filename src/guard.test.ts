@@ -95,6 +95,21 @@ describe('createGuard: nothing is dropped silently', () => {
   });
 });
 
+describe('createGuard: structured calls (2026-12-17)', () => {
+  it('a mint on an unknown network is unchecked, so onUnchecked applies and nothing is paid for', async () => {
+    const check = vi.fn(async () => v('ok'));
+    const call = { outputMint: '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr', network: 'some-new-cluster' };
+    expect((await createGuard(check, { onUnchecked: 'block' })('jupiter_swap', call))?.block).toBe(true);
+    expect(check).not.toHaveBeenCalled();
+  });
+  it('a payload naming many tokens is held for approval without a single check', async () => {
+    const check = vi.fn(async () => v('ok'));
+    const route = Array.from({ length: 500 }, (_, i) => ({ tokenOut: `0x${(i + 1).toString(16).padStart(40, '0')}` }));
+    expect((await createGuard(check)('swap', { route }))?.requireApproval).toBeDefined();
+    expect(check).not.toHaveBeenCalled();
+  });
+});
+
 describe('createGuard: unchecked trades are not silent', () => {
   it("says a checker error's help once per UTC day, whole, beside the short reason", async () => {
     let t = Date.UTC(2026, 10, 4, 10);
@@ -164,5 +179,18 @@ describe('clean', () => {
   it('strips control and bidi characters and bounds the length', () => {
     expect(clean('a\u001b[31mb\u202ec\n d')).toBe('a [31mb c d');
     expect(clean('x'.repeat(500)).length).toBe(160);
+  });
+});
+
+describe('a call too large to read in full', () => {
+  const pad = Array.from({ length: 30_000 }, () => ({}));
+  it('asks even by default, blocks under onUnchecked=block', async () => {
+    const call = { tokenOut: ADDR, pad, late: { x: { x: { tokenOut: ADDR } } } };
+    const r = await createGuard(async () => v('ok'))('swap', call);
+    expect(r?.requireApproval?.description).toContain('more parameters than the guard reads');
+    expect((await createGuard(async () => v('ok'), { onUnchecked: 'block' })('swap', call))?.block).toBe(true);
+  });
+  it('padding cannot turn a block into a question', async () => {
+    expect((await createGuard(async () => v('danger'))('swap', { tokenOut: ADDR, pad }))?.block).toBe(true);
   });
 });

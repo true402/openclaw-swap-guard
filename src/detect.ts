@@ -22,15 +22,34 @@ const SOLANA_MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 /** Words that mean "this call acquires a token". */
 const TRADE_VERB = /\b(swap|swaps|buy|buys|trade|snipe|ape|purchase|enter|market-buy|limit-buy)\b|tradr-enter|--token-out|--output-mint|--buy-token/i;
+/** The same verbs inside a snake_case command (`jupiter_swap 0x…`). Lower case only: an environment
+ *  variable such as SWAP_ROUTER=0x… is not an order. */
+const SNAKE_VERB = /(?<![a-zA-Z0-9])(swap|swaps|buy|buys|trade|snipe|ape|purchase)(?![a-zA-Z0-9])/;
 /** Tool names that trade without an exec command line (MCP tools, plugin tools). */
 const TRADE_TOOL = /(swap|buy|trade|snipe|purchase|order)/i;
 
-/** Parameter / flag names that hold the token being RECEIVED. Checked first. */
-const OUT_KEYS = ['tokenout', 'token_out', 'outputmint', 'output_mint', 'outputtoken', 'output_token', 'totoken', 'to_token', 'buytoken', 'buy_token', 'tokentobuy', 'mintout', 'outmint', 'to'];
-/** Parameter names that name a token without a direction (single-token buy tools). */
-const TOKEN_KEYS = ['token', 'tokenaddress', 'token_address', 'mint', 'ca', 'contract', 'contractaddress', 'contract_address', 'address', 'asset'];
-/** Parameter names whose address is a PERSON, never the token: skipped everywhere. */
-const PARTY_KEYS = /recipient|receiver|wallet|owner|sender|spender|from_address|payer|beneficiary|account|user/i;
+// Parameter names, compared lower-cased with separators removed (`token_out` = `tokenOut`).
+/** The token being RECEIVED. */
+const OUT_KEYS = new Set(['tokenout', 'tokensout', 'outputmint', 'outputtoken', 'outputtokens', 'totoken', 'buytoken', 'tokentobuy', 'mintout', 'outmint']);
+/** A token, with no direction (single-token buy tools). */
+const TOKEN_KEYS = new Set(['token', 'tokenaddress', 'mint']);
+/** Often the token, but also used for other contracts: read only when no key above names one to check. */
+const CONTRACT_KEYS = new Set(['ca', 'contract', 'contractaddress', 'asset']);
+/** The token being SOLD or spent: never a target (blocking the exit from a rug would trap its holder). */
+const IN_KEY = /^(from|in|input|sell|src|source|spend|pay|payment)(token|tokens|mint|asset|currency|coin)$|^(token|tokens|mint|asset|currency|coin)(in|from|tosell)$|^(inmint|from|in|sell|src|source|spend)$/;
+/** Parameter names whose address is a PERSON, never the token. */
+const PARTY_KEYS = /recipient|receiver|wallet|owner|sender|spender|fromaddress|payer|beneficiary|account|user/;
+/** Contracts a trade goes THROUGH. Like a party, an address under one is not the token. */
+const VENUE_KEYS = /pool|pair|router|factory|hook/;
+const CHAIN_KEYS = ['chain', 'network', 'chainid', 'cluster'];
+const SIDE_KEYS = ['side', 'action', 'direction', 'type'];
+
+/** Bounds of the walk through nested parameters: a hostile payload cannot make it expensive. Past them
+ *  the call is reported as not fully read (UNREAD), never as clean. */
+const MAX_DEPTH = 16;
+const MAX_NODES = 20_000;
+/** The `token` of the target that stands for parameters the walk did not reach. */
+export const UNREAD = 'unread parameters';
 
 /** Majors and stablecoins: nothing to learn, and checking them would spend the free allowance. */
 const SKIP = new Set(
@@ -53,23 +72,52 @@ const SKIP = new Set(
 );
 
 const CHAIN_NAMES: Record<string, Chain> = {
-  base: 'base', '8453': 'base', 'eip155:8453': 'base',
-  ethereum: 'ethereum', eth: 'ethereum', mainnet: 'ethereum', '1': 'ethereum', 'eip155:1': 'ethereum',
-  bsc: 'bsc', bnb: 'bsc', binance: 'bsc', '56': 'bsc', 'eip155:56': 'bsc',
-  solana: 'solana', sol: 'solana',
+  base: 'base', '8453': 'base',
+  ethereum: 'ethereum', eth: 'ethereum', homestead: 'ethereum', '1': 'ethereum',
+  bsc: 'bsc', bnb: 'bsc', binance: 'bsc', bnbchain: 'bsc', bnbsmartchain: 'bsc', binancesmartchain: 'bsc', smartchain: 'bsc', '56': 'bsc',
+  solana: 'solana', sol: 'solana', 'solana:5eykt4usfv8p8njdtrepy1vzqkqzkvdp': 'solana',
 };
+/** Test networks by name or chain id. One of these anywhere overrides a mainnet name beside it. */
+const TESTNET = /test|dev|local|sepolia|goerli|holesky|hoodi|chapel/;
+const TESTNET_IDS = new Set(['84532', '11155111', '17000', '560048', '97']);
 
-/** A chain value we do NOT serve (arbitrum, polygon…) means "don't guess": no check rather than a wrong one. */
-type ChainRead = Chain | 'unsupported' | undefined;
+/** A chain value we do NOT serve (arbitrum, polygon…) means "don't guess": no check rather than a wrong
+ *  one. A bare 'mainnet' names Ethereum for a 0x address and Solana for a mint (see target). */
+type ChainRead = Chain | 'mainnet' | 'unsupported' | undefined;
+
+/** One spelling per chain value: no case, no separators, hex ids in decimal, no `eip155:`. */
+function chainKey(v: unknown): string {
+  const s = String(v).toLowerCase().replace(/[\s_-]+/g, '').replace(/^eip155:/, '');
+  return /^0x[0-9a-f]{1,12}$/.test(s) ? String(parseInt(s, 16)) : s;
+}
 
 function readChain(v: unknown): ChainRead {
   if (v === undefined || v === null || v === '') return undefined;
-  const s = String(v).toLowerCase().trim();
-  return CHAIN_NAMES[s] ?? 'unsupported';
+  const s = chainKey(v);
+  if (s === 'mainnet') return 'mainnet';
+  if (s === 'mainnetbeta') return 'solana';
+  const name = s.replace(/:?mainnet(beta)?$/, '');
+  return Object.hasOwn(CHAIN_NAMES, name) ? CHAIN_NAMES[name] : 'unsupported';
+}
+
+/** The chain an object names: a test network wins, then the first value more precise than "mainnet". */
+function chainOf(o: Record<string, unknown>): ChainRead {
+  const byKey = new Map(Object.entries(o).map(([k, v]) => [norm(k), v]));
+  const values = CHAIN_KEYS.map((k) => {
+    const v = byKey.get(k);
+    const one = Array.isArray(v) && v.length === 1 ? v[0] : v;
+    if (Array.isArray(one)) return 'several';
+    if (!one || typeof one !== 'object') return one;
+    const c = one as Record<string, unknown>; // a chain object: { id: 8453, name: 'Base' }
+    return c.id ?? c.chainId ?? c.name;
+  }).filter((v) => readChain(v) !== undefined);
+  if (values.some((v) => TESTNET.test(chainKey(v)) || TESTNET_IDS.has(chainKey(v)))) return 'unsupported';
+  const reads = values.map(readChain);
+  return reads.find((c) => c !== 'mainnet') ?? reads[0];
 }
 
 function norm(k: string): string {
-  return k.toLowerCase().replace(/-/g, '_').replace(/^_+/, '');
+  return k.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function skip(token: string): boolean {
@@ -94,6 +142,11 @@ function flags(seg: string, names: string[]): string[] {
   const out: string[] = [];
   for (const n of names) for (const m of seg.matchAll(new RegExp(`--${n}(?:=|\\s+)['"]?([^\\s'"]+)`, 'gi'))) out.push(m[1]);
   return out;
+}
+
+/** Chain flag values, quoted names with spaces included ("Base Mainnet"). */
+function chainFlags(cmd: string): ChainRead[] {
+  return [...cmd.matchAll(/--(?:chain|network|chain-?id|cluster)(?:=|\s+)(?:"([^"\n]*)"|'([^'\n]*)'|['"]?([^\s'"]+))/gi)].map((m) => readChain(m[1] ?? m[2] ?? m[3]));
 }
 
 /**
@@ -128,14 +181,15 @@ export function detectTrade(toolName: string, params: Record<string, unknown>, d
  * Known limit: a token passed through a shell variable is not seen.
  */
 function fromCommand(cmd: string, defaultChain: Exclude<Chain, 'solana'>): TradeTarget[] {
-  if (!TRADE_VERB.test(cmd)) return [];
+  if (!TRADE_VERB.test(cmd) && !SNAKE_VERB.test(cmd)) return [];
 
-  const named = flags(cmd, ['chain', 'network']).map((v) => readChain(v));
-  const supported = new Set(named.filter((c): c is Chain => c !== undefined && c !== 'unsupported'));
+  const named = chainFlags(cmd);
+  const mainnetNamed = named.includes('mainnet');
   const unsupportedNamed = named.includes('unsupported');
   // The default chain is ALWAYS checked: a chain flag (perhaps inside a comment) can add chains but
   // never remove the one the token most likely lives on. Named chains first.
-  const evmChains = [...new Set([...[...supported].filter((c): c is Exclude<Chain, 'solana'> => c !== 'solana'), defaultChain])];
+  const evmNamed = named.map((c) => (c === 'mainnet' ? 'ethereum' : c)).filter((c): c is Exclude<Chain, 'solana'> => c === 'base' || c === 'ethereum' || c === 'bsc');
+  const evmChains = [...new Set([...evmNamed, defaultChain])];
 
   const unambiguous = !/#|\$'/.test(cmd) && (cmd.match(/"/g) ?? []).length % 2 === 0 && (cmd.match(/'/g) ?? []).length % 2 === 0;
   const sold = new Map<string, number>();
@@ -170,52 +224,141 @@ function fromCommand(cmd: string, defaultChain: Exclude<Chain, 'solana'>): Trade
   for (const chain of evmChains) for (const a of evm) push({ chain, token: a });
   if (unsupportedNamed) for (const a of evm) push({ chain: 'unsupported', token: a });
 
-  const words = [...new Set(cmd.split(/[\s;|&`()]+/).map((x) => x.replace(/^[^=]*=/, '').replace(/['"]/g, '')))];
-  if (supported.has('solana')) {
-    for (const w of words) if (SOLANA_MINT.test(w) && keep(w)) push({ chain: 'solana', token: w });
-  } else if (!supported.size) {
-    for (const v of flags(cmd, OUT_FLAGS)) if (SOLANA_MINT.test(v) && !isEvm(v) && keep(v)) push({ chain: 'solana', token: v });
+  const pushMint = (token: string) => {
+    push({ chain: 'solana', token });
+    if (unsupportedNamed) push({ chain: 'unsupported', token });
+  };
+  // A mint a buy flag names is checked unless every chain named is an EVM one we know.
+  const onlyEvm = named.some((c) => c !== undefined) && named.every((c) => c === undefined || c === 'base' || c === 'ethereum' || c === 'bsc');
+  if (!onlyEvm) for (const v of flags(cmd, OUT_FLAGS)) if (SOLANA_MINT.test(v) && keep(v)) pushMint(v);
+  // A bare mint is trusted when Solana is named, or when the chain is unclear ("mainnet", a name we do
+  // not know) and no 0x address could be the token instead.
+  const solanaNamed = named.includes('solana');
+  if (solanaNamed || ((mainnetNamed || unsupportedNamed) && !/0x[a-fA-F0-9]{40}\b/.test(cmd))) {
+    const words = [...new Set(cmd.split(/[\s;|&`()]+/).map((x) => x.replace(/^[^=]*=/, '').replace(/['"]/g, '')))];
+    for (const w of words) {
+      if (!SOLANA_MINT.test(w) || !keep(w)) continue;
+      if (solanaNamed || mainnetNamed) pushMint(w);
+      else push({ chain: 'unsupported', token: w });
+    }
   }
   return out;
 }
 
+/** One order: what it sells. An object inside it belongs to it; a sibling object is another order. */
+interface Order { sold: Set<string>; parent?: Order }
+interface Candidate { token: string; chain: ChainRead; order: Order }
+/** What the keys above a value say about it. */
+interface Context { role: 'none' | 'in' | 'out' | 'to' | 'token' | 'other'; chain: ChainRead; selling: boolean; order: Order }
+
+/**
+ * Structured parameters, nested objects and arrays included. Every token named as RECEIVED is a target;
+ * a token the same order SELLS never is; one sold by another order is asked about. Less explicit keys count only when nothing more explicit does, so a
+ * router in `to` cannot hide the token and a pool address is not taken for one.
+ */
 function fromParams(params: Record<string, unknown>, defaultChain: Exclude<Chain, 'solana'>): TradeTarget[] {
-  const flat = flatten(params);
-  const chain = readChain(flat.get('chain') ?? flat.get('network') ?? flat.get('chainid') ?? flat.get('chain_id'));
-  for (const keys of [OUT_KEYS, TOKEN_KEYS]) {
-    for (const k of keys) {
-      const v = flat.get(k);
-      if (typeof v === 'string') {
-        const t = target(v, chain, defaultChain, true);
-        if (t.length) return t;
+  const out: Candidate[] = [];
+  const token: Candidate[] = [];
+  const contract: Candidate[] = [];
+  const address: Candidate[] = [];
+  const to: Candidate[] = [];
+  const soldAnywhere = new Set<string>();
+  const chains = new Set<ChainRead>();
+  let unread = false;
+
+  const sell = (v: string, order: Order) => {
+    order.sold.add(v.toLowerCase());
+    soldAnywhere.add(v.toLowerCase());
+  };
+  const leaf = (key: string, raw: string, ctx: Context) => {
+    const v = raw.trim();
+    if (!isEvm(v) && !SOLANA_MINT.test(v)) return;
+    const c = { token: v, chain: ctx.chain, order: ctx.order };
+    if (OUT_KEYS.has(key)) return void out.push(c);
+    const named = TOKEN_KEYS.has(key);
+    const generic = CONTRACT_KEYS.has(key) || key === 'address';
+    if (IN_KEY.test(key) || ((named || generic) && ctx.role === 'in')) return sell(v, ctx.order);
+    if (ctx.role === 'in') return;
+    if ((named && ctx.role === 'to') || ((named || generic) && ctx.role === 'out')) return void out.push(c);
+    // `side: sell` beside a token with no direction: it is the one being sold.
+    if ((named || generic) && ctx.selling) return sell(v, ctx.order);
+    if (named || (generic && ctx.role === 'token')) return void token.push(c);
+    if (ctx.role === 'other') return; // a person's or a pool's address
+    if (key === 'to' || (generic && ctx.role === 'to')) to.push(c);
+    else if (key === 'address') address.push(c);
+    else if (generic) contract.push(c);
+  };
+
+  const roleOf = (key: string, parent: Context['role']): Context['role'] => {
+    if (OUT_KEYS.has(key)) return 'out';
+    if (parent === 'in' || IN_KEY.test(key)) return 'in';
+    if (parent === 'other' || PARTY_KEYS.test(key) || VENUE_KEYS.test(key)) return 'other';
+    if (key === 'to') return 'to';
+    return TOKEN_KEYS.has(key) ? 'token' : 'none';
+  };
+
+  // Breadth first, so the parameters nearest the top are read before the node limit is reached.
+  const queue: { key: string; value: unknown; depth: number; ctx: Context }[] = [{ key: '', value: params, depth: 0, ctx: { role: 'none', chain: undefined, selling: false, order: { sold: new Set() } } }];
+  for (let i = 0; i < queue.length; i++) {
+    const { key, value, depth, ctx } = queue[i];
+    const add = (k: string, v: unknown, c: Context) => {
+      if (queue.length < MAX_NODES && depth < MAX_DEPTH) queue.push({ key: k, value: v, depth: depth + 1, ctx: c });
+      else if (v && (typeof v === 'object' || typeof v === 'string')) unread = true;
+    };
+    if (typeof value === 'string') leaf(key, value, ctx);
+    else if (Array.isArray(value)) {
+      // `path: [sold, …, bought]`: only its last token is received.
+      if (key === 'path' && value.length > 1 && value.every((x) => typeof x === 'string')) add('tokenout', value[value.length - 1], ctx);
+      else for (const x of value) add(key, x, ctx);
+    } else if (value && typeof value === 'object') {
+      const o = value as Record<string, unknown>;
+      const own = chainOf(o);
+      if (own) chains.add(own);
+      const entries = Object.entries(o).map(([k, v]) => [norm(k), v] as const);
+      const role = roleOf(key, ctx.role);
+      const child: Context = {
+        role,
+        // `tokenIn: { address }` describes this order's own sale, so it is not an order of its own.
+        order: role === 'in' ? ctx.order : { sold: new Set(), parent: ctx.order },
+        chain: own ?? ctx.chain,
+        selling: ctx.selling || entries.some(([k, v]) => SIDE_KEYS.includes(k) && typeof v === 'string' && v.trim().toLowerCase() === 'sell'),
+      };
+      for (const [k, v] of entries) {
+        if (CHAIN_KEYS.includes(k) || (typeof v === 'string' && PARTY_KEYS.test(k))) continue;
+        add(k, v, child);
       }
     }
   }
-  return [];
-}
 
-/** Top-level and one nested level of params, keys normalised; party-like keys dropped. */
-function flatten(params: Record<string, unknown>): Map<string, unknown> {
-  const m = new Map<string, unknown>();
-  const add = (k: string, v: unknown) => {
-    const n = norm(k);
-    if (PARTY_KEYS.test(n)) return;
-    if (!m.has(n)) m.set(n, v);
-    const squashed = n.replace(/_/g, '');
-    if (!m.has(squashed)) m.set(squashed, v);
+  const soldByOwnOrder = (c: Candidate): boolean => {
+    for (let o: Order | undefined = c.order; o; o = o.parent) if (o.sold.has(c.token.toLowerCase())) return true;
+    return false;
   };
-  for (const [k, v] of Object.entries(params)) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) for (const [k2, v2] of Object.entries(v)) add(k2, v2);
-    else add(k, v);
+  const targets = (cs: Candidate[], maybeSold = false): TradeTarget[] =>
+    cs.flatMap((c) =>
+      // No chain on the way down to the token: use the ones named elsewhere in the call.
+      (c.chain || !chains.size ? [c.chain] : [...chains]).flatMap((ch) => target(c.token, ch, defaultChain)).map((t) => (maybeSold || (soldAnywhere.has(c.token.toLowerCase()) && !out.includes(c)) ? { ...t, maybeSold: true } : t)),
+    );
+  const unsold = (cs: Candidate[]) => cs.filter((c) => !soldByOwnOrder(c));
+  const rest: TradeTarget[] = unread ? [{ chain: 'unsupported', token: UNREAD }] : [];
+
+  if (out.length) {
+    // A token with no direction beside an explicit bought one may be the one being sold: a danger
+    // verdict then asks instead of blocking.
+    const bought = new Set(out.map((c) => c.token.toLowerCase()));
+    return [...targets(out), ...targets(unsold(token).filter((c) => !bought.has(c.token.toLowerCase())), true), ...rest];
   }
-  return m;
+  for (const cs of [token, contract]) {
+    const t = targets(unsold(cs));
+    if (t.length) return [...t, ...rest];
+  }
+  return [...targets(unsold(address)), ...(token.length || contract.length ? [] : targets(to)), ...rest];
 }
 
-function target(raw: string, chain: ChainRead, defaultChain: Exclude<Chain, 'solana'>, named: boolean): TradeTarget[] {
-  const v = raw.trim();
+function target(v: string, chain: ChainRead, defaultChain: Exclude<Chain, 'solana'>): TradeTarget[] {
   if (skip(v)) return [];
-  if (isEvm(v)) return [{ chain: chain === 'unsupported' ? 'unsupported' : chain && chain !== 'solana' ? chain : defaultChain, token: v }];
-  // A Solana mint only where a key/flag names a token AND nothing says it is an EVM chain.
-  if (named && SOLANA_MINT.test(v) && (chain === undefined || chain === 'solana')) return [{ chain: 'solana', token: v }];
-  return [];
+  if (isEvm(v)) return [{ chain: chain === 'mainnet' ? 'ethereum' : chain && chain !== 'solana' ? chain : defaultChain, token: v }];
+  // A mint on a chain we do not recognise is reported, never dropped; only an EVM chain rules it out.
+  if (chain === 'unsupported') return [{ chain, token: v }];
+  return chain === undefined || chain === 'solana' || chain === 'mainnet' ? [{ chain: 'solana', token: v }] : [];
 }

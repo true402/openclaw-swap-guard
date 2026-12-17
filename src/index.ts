@@ -17,14 +17,16 @@ export function readConfig(raw: unknown): Config {
   const c = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const pick = <T extends string>(v: unknown, allowed: readonly T[]): T | undefined => (allowed.includes(v as T) ? (v as T) : undefined);
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
+  // A limit of 0 is an answer ("never pay"), not a missing value.
+  const limit = (v: unknown) => (v === 0 ? 0 : num(v));
   return {
     defaultChain: CHAINS.has(c.defaultChain as string) ? (c.defaultChain as Config['defaultChain']) : undefined,
     onCaution: pick(c.onCaution, ['allow', 'ask'] as const),
     onUnchecked: pick(c.onUnchecked, ['allow', 'ask', 'block'] as const),
     allowTokens: Array.isArray(c.allowTokens) ? c.allowTokens.filter((x): x is string => typeof x === 'string') : undefined,
     timeoutMs: num(c.timeoutMs),
-    maxAmountUsd: num(c.maxAmountUsd),
-    maxPaidChecksPerDay: num(c.maxPaidChecksPerDay),
+    maxAmountUsd: limit(c.maxAmountUsd),
+    maxPaidChecksPerDay: limit(c.maxPaidChecksPerDay),
   };
 }
 
